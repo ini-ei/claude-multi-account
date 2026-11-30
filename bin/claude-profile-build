@@ -1,0 +1,156 @@
+#!/bin/zsh
+# 別アカウント用の Claude Desktop（アイコン違いのコピー）を作る / 作り直す
+#
+#   claude-profile-build <プロファイル名> [--name "アプリ名"] [--color 色] [--letter 文字]
+#   claude-profile-build --all        … 作ったものを全部作り直す（本体の更新時は起動時に自動で行う）
+#
+#   色: blue / green / purple / pink / teal / red / orange(本体と同じ)
+#   例: claude-profile-build Work --name "Claude Work" --color green --letter W
+set -e
+
+SRC=/Applications/Claude.app
+SHARE="$HOME/.local/share/claude-profiles"
+LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+
+if [[ "$1" == "--all" ]]; then
+  for conf in "$SHARE"/*.conf(N); do "$0" "${conf:t:r}"; done
+  exit 0
+fi
+
+profile="$1"; [[ -n "$profile" ]] || usage; shift
+[[ "$profile" =~ '^[A-Za-z0-9_-]+$' ]] || { echo "プロファイル名は英数字・-・_ だけにしてください"; exit 1; }
+
+# 以前の設定があれば読み込む
+app_name="Claude $profile"; color=blue; letter=""
+conf="$SHARE/$profile.conf"
+[[ -f "$conf" ]] && source "$conf"
+while (( $# )); do
+  case "$1" in
+    --name)   app_name="$2"; shift 2 ;;
+    --color)  color="$2"; shift 2 ;;
+    --letter) letter="$2"; shift 2 ;;
+    *) usage ;;
+  esac
+done
+[[ "$app_name" != "Claude" && "$app_name" != */* ]] || { echo "アプリ名に「Claude」だけや / は使えません"; exit 1; }
+[[ -n "$letter" ]] || { last="${app_name##* }"; letter="${last[1]:u}"; }
+
+case "$color" in
+  blue) hue=3.6 ;; green) hue=1.9 ;; purple) hue=4.5 ;; pink) hue=5.4 ;;
+  teal) hue=2.9 ;; red) hue=-0.3 ;; orange) hue=0 ;;
+  *) echo "色は blue / green / purple / pink / teal / red / orange から選んでください"; exit 1 ;;
+esac
+
+[[ -d "$SRC" ]] || { echo "$SRC が見つかりません。Claude Desktop をインストールしてください"; exit 1; }
+
+dir="$HOME/Library/Application Support/Claude-$profile"
+DST="$HOME/Applications/$app_name.app"
+TMP="$HOME/Applications/.$app_name.building.app"
+NEW_ID="com.anthropic.claudefordesktop.profile-${profile:l}"
+
+# 起動中は作り直さない（同じデータを二重に開かないため）
+running=0
+for line in "${(@f)$(ps -axo command=)}"; do
+  [[ "$line" == *"--user-data-dir=$dir" || "$line" == *"--user-data-dir=$dir "* ]] && { running=1; break; }
+done
+if (( running )); then
+  echo "「$app_name」（$profile）が起動中です。Cmd+Q で終了してから実行してください。"
+  exit 1
+fi
+
+mkdir -p "$SHARE" "$HOME/Applications"
+print -r -- "app_name=${(qq)app_name}
+color=${(qq)color}
+letter=${(qq)letter}" > "$conf"
+
+ver=$(defaults read "$SRC/Contents/Info" CFBundleShortVersionString)
+echo "Claude $ver をコピーしています（$app_name / $profile）..."
+rm -rf "$TMP"
+ditto "$SRC" "$TMP"
+C="$TMP/Contents"; P="$C/Info.plist"
+
+# --- アイコン ---
+major=$(sw_vers -productVersion | cut -d. -f1)
+style=rounded; (( major >= 26 )) && style=full
+if xcode-select -p >/dev/null 2>&1; then
+  work=$(mktemp -d)
+  swift "$SHARE/makeicon.swift" "$SRC/Contents/Resources/electron.icns" "$work/icon.iconset" "$hue" "$letter" "$style"
+  iconutil -c icns "$work/icon.iconset" -o "$C/Resources/electron.icns"
+  rm -rf "$work"
+  /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$P" 2>/dev/null || true
+else
+  echo "⚠ Xcode Command Line Tools が無いため、アイコンは本体と同じになります（xcode-select --install で入れられます）"
+fi
+
+# --- 別アプリとして扱わせる ---
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $NEW_ID" "$P"
+/usr/libexec/PlistBuddy -c "Delete :CFBundleDisplayName" "$P" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $app_name" "$P"
+
+# --- 起動時に必ず専用のデータフォルダを使う入口 ---
+/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable ClaudeProfile" "$P"
+{
+  print -r -- '#!/bin/zsh'
+  print -r -- "dir=${(qq)dir}"
+  print -r -- "profile=${(qq)profile}"
+  print -r -- "app_name=${(qq)app_name}"
+  print -r -- "build=${(qq)${0:A}}"
+  cat <<'EOS'
+here="${0:A:h}"
+mkdir -p "$dir"
+notify() { osascript -e "display notification \"${1//\"/}\" with title \"${app_name//\"/}\"" >/dev/null 2>&1 &! }
+
+# Claude 本体が更新されていたら、起動する前に自動で作り直す
+# （作り直しは同じ場所にできるので、下の exec は新しい方を起動する）
+src_ver=$(defaults read /Applications/Claude.app/Contents/Info CFBundleShortVersionString 2>/dev/null)
+my_ver=$(cat "$here/../Resources/profile-base-version" 2>/dev/null)
+if [[ -n "$src_ver" && "$src_ver" != "$my_ver" && -x "$build" ]]; then
+  if codesign --verify /Applications/Claude.app 2>/dev/null; then
+    notify "Claude 本体の更新（$src_ver）に合わせて作り直しています。数秒お待ちください。"
+    log="$HOME/Library/Logs/claude-profiles/$profile.log"
+    mkdir -p "${log:h}"
+    if "$build" "$profile" >"$log" 2>&1; then
+      notify "作り直しました。初回はキーチェーンの確認が出たら「常に許可」を押してください。"
+    else
+      notify "作り直しに失敗しました。前のバージョンで起動します。（$log）"
+    fi
+  fi
+  # 本体が更新の途中（署名が確認できない）なら、今回は前のまま起動し、次回の起動で作り直す
+fi
+
+if [[ ! -x "$here/Claude" ]]; then
+  notify "起動できませんでした。ターミナルで claude-profile-build $profile を実行してください。"
+  exit 1
+fi
+exec "$here/Claude" --user-data-dir="$dir" "$@"
+EOS
+} > "$C/MacOS/ClaudeProfile"
+chmod +x "$C/MacOS/ClaudeProfile"
+echo "$ver" > "$C/Resources/profile-base-version"
+
+# --- 署名を付け直す（Anthropic 専用の権限は外し、自分で付けられる権限だけ残す）---
+rm -f "$C/embedded.provisionprofile"
+ENT=$(mktemp -t claude-profile-ent)
+cat > "$ENT" <<'EOS'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+  <key>com.apple.security.virtualization</key><true/>
+  <key>com.apple.security.automation.apple-events</key><true/>
+  <key>com.apple.security.device.audio-input</key><true/>
+  <key>com.apple.security.device.camera</key><true/>
+</dict></plist>
+EOS
+codesign --force -s - --identifier "$NEW_ID" --entitlements "$ENT" "$C/MacOS/Claude" 2>/dev/null
+codesign --force -s - --identifier "$NEW_ID" --entitlements "$ENT" "$TMP" 2>/dev/null
+rm -f "$ENT"
+codesign --verify --deep --strict "$TMP"
+
+rm -rf "$DST"
+mv "$TMP" "$DST"
+"$LSREG" -f "$DST"
+echo "✅ できました: $DST"
+echo "   データの保存先: $dir"

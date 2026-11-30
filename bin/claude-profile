@@ -1,0 +1,34 @@
+#!/bin/zsh
+# 別アカウント用の Claude Desktop を起動する（起動中なら前に出す）
+#   claude-profile            … 作ったプロファイルの一覧
+#   claude-profile <名前>     … そのプロファイルを起動
+SHARE="$HOME/.local/share/claude-profiles"
+
+profile="$1"
+if [[ -z "$profile" ]]; then
+  echo "作ったプロファイル:"
+  for conf in "$SHARE"/*.conf(N); do
+    app_name=""; source "$conf"; echo "  ${conf:t:r}  →  $app_name"
+  done
+  exit 0
+fi
+
+conf="$SHARE/$profile.conf"
+[[ -f "$conf" ]] || { echo "プロファイル「$profile」はまだありません。claude-profile-build $profile で作れます"; exit 1; }
+source "$conf"
+dir="$HOME/Library/Application Support/Claude-$profile"
+
+# 同じデータフォルダの二重起動を防ぐ。起動中なら前面に出すだけ
+pid=""
+for line in "${(@f)$(ps -axo pid=,command=)}"; do
+  if [[ "$line" == *"/Contents/MacOS/Claude --user-data-dir=$dir" || "$line" == *"/Contents/MacOS/Claude --user-data-dir=$dir "* ]]; then
+    pid="${${line## #}%% *}"; break
+  fi
+done
+if [[ -n "$pid" ]]; then
+  osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSRunningApplication.runningApplicationWithProcessIdentifier($pid).activateWithOptions(\$.NSApplicationActivateAllWindows)" >/dev/null 2>&1
+  echo "起動中なので前に出しました（$app_name）"
+  exit 0
+fi
+
+open "$HOME/Applications/$app_name.app" && echo "起動しました（$app_name）"
